@@ -10,13 +10,14 @@
       4. Uninstall - wusa.exe /uninstall /kb:N and, additionally, DISM /Remove-Package for Package_for_* service packages that wusa usually cannot remove on Windows 10/11.
       5. Cleanup - reclaims disk space after the installed updates are tested: removes superseded components from the WinSxS store via DISM /StartComponentCleanup (the engine behind the Disk Cleanup item "Windows Update Cleanup"; with /ResetBase updates become permanent), clears the Windows Update caches (SoftwareDistribution\Download, Delivery Optimization) and deletes the update files downloaded by this tool (the wsusscn2.cab catalog copy is kept).
       6. Download queue - updates found by the offline scan can be added to a persistent queue (the "Download queue" tab). The queue is saved to download-queue.json in the working folder on every change and on exit, so it travels with the portable project folder. On a computer WITH Internet access the tool can be opened without administrator rights and the whole queue downloaded with one button: the queued items carry their direct file URLs (Microsoft CDN or the configured WSUS source), so no catalog and no scan are needed there - the files land in the same Updates\KB_XXXXXXXX subfolders as a local download would. Copy the folder back to the target computer, run [Scan (offline)] again - the downloaded updates are recognized ("files already downloaded") - and [Install selected]. Downloading the queue never re-fetches files that are already in the Updates folder with a matching SHA-1 checksum; the [Force re-download] button re-fetches the whole queue from scratch and overwrites the existing copies. Note: the offline scan itself needs administrator rights (scan package registration in the Windows Update service store), so the offline computer is used with elevation - the unelevated mode is meant for the online computer's downloads.
+      7. Service menu - "Forced upgrade to 22H2" (the [Service] button; for Windows 10 21H2 incl. LTSC 2021, build 19044): downloads the Windows 10 22H2 Enablement Package (KB5015684, ~0.2 MB, Microsoft CDN), extracts its payload cab and applies it via DISM /Add-Package /IgnoreCheck - DISM instead of wusa, so the upgrade also works with the update agent service disabled. Builds 19044 (21H2) and 19045 (22H2) share one code base, so the package only flips the version switch that takes effect after a reboot; /IgnoreCheck is needed because the package applicability rules exclude the LTSC editions (a plain wusa/DISM install refuses there). Checked before the run: build 19041-19044, the July 2022 LCU KB5015878 (build 1904x.1865) or later, no pending reboot; a risk warning is shown first - the LTSC upgrade is unofficial and a failed switch may leave a full Windows reinstall as the only repair (as long as the system boots, the package can be rolled back on the "Installed (uninstall)" tab). The [Check / download catalog] button also keeps the enablement package prefetched and checksum-verified in Updates\KB5015684 alongside the catalog (a missing or corrupt copy is re-downloaded, an intact one reused; without a network the prefetch is skipped with a log hint and never fails the catalog check), so the forced upgrade is always ready to run offline.
     WSUS download mode (optional): a WSUS server stores update files in its content store (IIS virtual directory "Content" -> WSUSContent folder) as Content/<hash[0:2]>/<hash>.<ext>, where the 40-hex <hash> is the SHA1 hash of the file - the same hash that is embedded in the Microsoft CDN file name. When a WSUS source is configured, the tool maps each CDN URL to the matching WSUS content path, probes it (HTTP HEAD or UNC Test-Path), and downloads from there; if a file is missing on the WSUS server (e.g. the update is not approved/downloaded there), the tool falls back to the Internet CDN automatically. The scan itself always remains offline (local wsusscn2.cab).
 
 .PARAMETER WorkDir
     Working folder (catalog copy, Updates subfolder, log file, state file). The tool is portable by default: it uses the folder where the script file itself is located, e.g. C:\Scripts for C:\Scripts\WinManUpdateTool1.ps1. If that folder is not writable, it falls back to C:\ProgramData\WinManUpdateTool1, then to %LOCALAPPDATA%\WinManUpdateTool1.
 
 .PARAMETER CatalogPath
-    Path to a ready-made wsusscn2.cab (e.g. a network share \\srv\wsus\wsusscn2.cab). Can also be typed in the GUI later. Resolution order: the given file -> a local copy in the working folder (server date is checked) -> download from go.microsoft.com/fwlink.
+    Path to a ready-made wsusscn2.cab (e.g. a network share \\srv\wsus\wsusscn2.cab). Can also be typed in the GUI later. Resolution order: the given file -> a local copy in the working folder (server date is checked) -> download from go.microsoft.com/fwlink. The GUI prefills the default local path into the catalog box; that path counts as "no specification" and runs through the freshness check, so [Check / download catalog] also refreshes an existing local copy.
 
 .PARAMETER WsusServer
     Optional download source: http://<server>[:8530][/Content] or a UNC path to the WSUS content folder (e.g. \\wsus\wsus$\WSUSContent). Can also be typed in the GUI. Empty (default) = download from the Internet CDN. The GUI value is saved to settings.json in the working folder on exit and restored on the next start; an explicit -WsusServer parameter overrides the saved value.
@@ -56,7 +57,7 @@ param(
     [switch]$NoElevate,
     [switch]$AutoElevate
 )
-$Script:version = '0.8 (26 Nov 2026)'
+$Script:version = '0.9 (04 Dec 2026)'
 
 $ErrorActionPreference = 'Continue'
 
@@ -82,6 +83,15 @@ $script:ModeListInstalled = 'ListInstalled'
 $script:ModeUninstall = 'Uninstall'
 $script:ModeCleanup = 'Cleanup'
 $script:ModeDownloadQueue = 'DownloadQueue'
+$script:ModeUpgrade22H2 = 'Upgrade22H2'
+# Windows 10 22H2 Enablement Package (EKB KB5015684) for the [Service] menu item "Forced upgrade to 22H2": builds 19044 (21H2, incl. Enterprise LTSC 2021) and 19045 (22H2) share one code base and the package only flips the version switch (effective after a reboot). Direct Microsoft CDN MSU URLs per architecture - the SHA-1 embedded in the file name is used for the integrity check, b1.download... is the fallback mirror of the same file; the WSUS source is not consulted for it (an Upgrade-classification product most WSUS servers have not downloaded, and the file is tiny). Minimum UBR: the July 2022 LCU KB5015878 (build 1904x.1865) or later must be installed, otherwise the package refuses to apply. All three URLs re-verified on 04 Dec 2026: alive, and each file's SHA-1 matches the digest in its name.
+$script:Ekb22H2Kb = 'KB5015684'
+$script:Ekb22H2MinUbr = 1865
+$script:Ekb22H2Urls = @{
+    x64   = @('https://catalog.s.download.windowsupdate.com/c/upgr/2022/07/windows10.0-kb5015684-x64_523c039b86ca98f2d818c4e6706e2cc94b634c4a.msu', 'http://b1.download.windowsupdate.com/c/upgr/2022/07/windows10.0-kb5015684-x64_523c039b86ca98f2d818c4e6706e2cc94b634c4a.msu')
+    x86   = @('https://catalog.s.download.windowsupdate.com/c/upgr/2022/07/windows10.0-kb5015684-x86_556015f4260dd75ca30b3e84484ea5b3ec97fa08.msu', 'http://b1.download.windowsupdate.com/c/upgr/2022/07/windows10.0-kb5015684-x86_556015f4260dd75ca30b3e84484ea5b3ec97fa08.msu')
+    arm64 = @('https://catalog.s.download.windowsupdate.com/c/upgr/2022/07/windows10.0-kb5015684-arm64_a4cc6e95084da14adb972e1d67cf573a244ed7a3.msu', 'http://b1.download.windowsupdate.com/c/upgr/2022/07/windows10.0-kb5015684-arm64_a4cc6e95084da14adb972e1d67cf573a244ed7a3.msu')
+}
 # registry path for the OS build (CurrentBuild + UBR)
 $script:RegOsBuild = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 
@@ -475,7 +485,7 @@ $script:WorkerScript = {
         }
     }
 
-    # True - the server reports a newer version of the file (or the check failed, so re-download is the safe choice); False - 304 / date not newer than the local file
+    # Freshness of a local file vs its server copy: 'newer' - the server answered and reports a newer version; 'current' - the server answered and the local copy is fine (304 or the server date is not newer); 'unreachable' - the server could not be contacted at all, so nothing is known about a newer copy. The callers keep the local file on 'unreachable' instead of deleting it for a re-download that would fail anyway - an offline machine must keep working with what it has.
     function Test-RemoteNewer {
         param([string]$Url, [datetime]$LocalUtc, [switch]$NoProxy)
         try {
@@ -489,15 +499,15 @@ $script:WorkerScript = {
             try {
                 $srv = [DateTime]::MinValue
                 try { $srv = $r.LastModified } catch { }
-                if ($srv -ne [DateTime]::MinValue -and $srv.ToUniversalTime() -le $LocalUtc.AddMinutes(2)) { return $false }
-                return $true
+                if ($srv -ne [DateTime]::MinValue -and $srv.ToUniversalTime() -le $LocalUtc.AddMinutes(2)) { return 'current' }
+                return 'newer'
             } finally { $r.Close() }
         } catch [System.Net.WebException] {
             $resp = $_.Exception.Response
-            if ($resp -and ([int]$resp.StatusCode -eq 304)) { return $false }
-            return $true
+            if ($resp -and ([int]$resp.StatusCode -eq 304)) { return 'current' }
+            return 'unreachable'
         } catch {
-            return $true
+            return 'unreachable'
         }
     }
 
@@ -617,21 +627,35 @@ $script:WorkerScript = {
         return [pscustomobject]@{ Url = $Url; Unc = $false; Source = $SrcInternet }
     }
 
-    # Catalog wsusscn2.cab: given path -> local copy (date-checked) -> download from the official fwlink
+    # Catalog wsusscn2.cab: given path -> local copy (date-checked) -> download from the official fwlink. Sets $script:CatalogOffline so the [Check / download catalog] mode knows the CDN proved unreachable and must skip the KB5015684 prefetch instead of timing out on it as well.
     function Get-CatalogFile {
         $defaultTarget = Join-Path $WorkDir 'updates\wsusscn2.cab'
-        if ($CatalogFile -and (Test-Path -LiteralPath $CatalogFile -PathType Leaf)) {
-            if (-not (Test-CabHeader -Path $CatalogFile)) { throw ('Catalog: the specified file is not a valid cabinet: {0}' -f $CatalogFile) }
-            Write-Log ('Catalog: using the specified file: {0}' -f $CatalogFile)
-            return $CatalogFile
+        $script:CatalogOffline = $false
+        # the GUI prefills the default local path into the catalog box - that is NOT a user specification: the same path must run through the freshness logic, otherwise [Check / download catalog] would never refresh an existing local copy
+        $specified = ''
+        if ($CatalogFile) { $specified = ([string]$CatalogFile).Trim() }
+        if ($specified -ne '' -and $specified -ieq $defaultTarget) { $specified = '' }
+        if ($specified -ne '' -and (Test-Path -LiteralPath $specified -PathType Leaf)) {
+            if (-not (Test-CabHeader -Path $specified)) { throw ('Catalog: the specified file is not a valid cabinet: {0}' -f $specified) }
+            Write-Log ('Catalog: using the specified file: {0}' -f $specified)
+            return $specified
         }
+        $haveValidLocal = $false
         if (Test-Path -LiteralPath $defaultTarget -PathType Leaf) {
             if (-not (Test-CabHeader -Path $defaultTarget)) {
                 Write-Log 'Catalog: the local wsusscn2.cab is not a valid cabinet (truncated or corrupt) - re-downloading it.'
             } else {
+                $haveValidLocal = $true
                 $localUtc = (Get-Item -LiteralPath $defaultTarget).LastWriteTimeUtc
                 Write-Log ('Catalog: local wsusscn2.cab found (modified {0}), checking freshness...' -f (Get-Date $localUtc -Format 'dd.MM.yyyy HH:mm'))
-                if (-not (Test-RemoteNewer -Url $CatalogUrl -LocalUtc $localUtc)) {
+                $freshness = Test-RemoteNewer -Url $CatalogUrl -LocalUtc $localUtc
+                if ($freshness -eq 'unreachable') {
+                    # nothing is known about a newer copy and a download attempt would fail anyway - keep and use the local file, an offline machine must keep working
+                    $script:CatalogOffline = $true
+                    Write-Log 'Catalog: the catalog server could not be reached (offline?) - keeping and using the local wsusscn2.cab.'
+                    return $defaultTarget
+                }
+                if ($freshness -eq 'current') {
                     Write-Log 'Catalog: the local copy is up to date, no download needed.'
                     return $defaultTarget
                 }
@@ -640,13 +664,78 @@ $script:WorkerScript = {
         } else {
             Write-Log ('Catalog: no local wsusscn2.cab yet - downloading from {0} (400-600 MB, may take a while).' -f $CatalogUrl)
         }
-        Invoke-HttpDownload -Url $CatalogUrl -DestPath $defaultTarget -Label 'Catalog wsusscn2.cab' -Base 0 -Span 1 | Out-Null
+        try {
+            Invoke-HttpDownload -Url $CatalogUrl -DestPath $defaultTarget -Label 'Catalog wsusscn2.cab' -Base 0 -Span 1 | Out-Null
+        } catch {
+            # a failed refresh must not kill the operation while the previous copy is still perfectly usable for a scan - only the very first download (no local copy at all) stays fatal
+            if ($haveValidLocal -and (Test-Path -LiteralPath $defaultTarget -PathType Leaf)) {
+                $script:CatalogOffline = $true
+                Write-Log ('Catalog: refreshing the local wsusscn2.cab failed: {0} - keeping and using the existing local copy.' -f $_.Exception.Message)
+                return $defaultTarget
+            }
+            throw
+        }
         if (-not (Test-CabHeader -Path $defaultTarget)) {
             Remove-Item -LiteralPath $defaultTarget -Force
             throw 'Catalog: the downloaded wsusscn2.cab is not a valid cabinet (the server or a proxy returned garbage instead of the catalog) - deleted. Run the operation again to retry.'
         }
         Write-Log ('Catalog: downloaded to {0}' -f $defaultTarget)
         return $defaultTarget
+    }
+
+    # Ensure the Windows 10 22H2 Enablement Package (KB5015684) for this OS architecture is on disk in Updates\KB5015684: an intact existing file (SHA-1 digest embedded in its name) is reused as is, a missing or corrupt one is (re-)downloaded from the known Microsoft CDN mirrors (about 0.2 MB). Returns the file path or $null and never throws (except on the user cancel), so the forced upgrade treats a failure as fatal while the catalog check only warns and continues.
+    function Get-Ekb22H2File {
+        # package for the OS architecture (PROCESSOR_ARCHITEW6432 sees through a 32-bit process on 64-bit Windows)
+        $arch = [string]$env:PROCESSOR_ARCHITECTURE
+        if ($env:PROCESSOR_ARCHITEW6432) { $arch = [string]$env:PROCESSOR_ARCHITEW6432 }
+        $archKey = ''
+        if ($arch -eq 'AMD64') { $archKey = 'x64' } elseif ($arch -eq 'ARM64') { $archKey = 'arm64' } elseif ($arch -eq 'x86') { $archKey = 'x86' }
+        if (-not $archKey -or -not $Ekb22H2Urls.ContainsKey($archKey)) { Write-Log ('{0}: unsupported processor architecture "{1}" - no enablement package URL is configured for it.' -f $Ekb22H2Kb, $arch); return $null }
+        $dir = Join-Path (Join-Path $WorkDir 'Updates') $Ekb22H2Kb
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $name = Get-UrlFileName ([string](@($Ekb22H2Urls[$archKey])[0]))
+        $dest = Join-Path $dir $name
+        $nameHash = Get-FileNameHash $name
+        if (Test-FileIntegrity -Path $dest -ExpectedHash $nameHash) {
+            Write-Log ('{0}: {1} is already on disk - checksum verified, reusing.' -f $Ekb22H2Kb, $name)
+            return $dest
+        }
+        foreach ($u in @($Ekb22H2Urls[$archKey])) {
+            if ($sync.Cancel) { throw $CancelMsg }
+            try {
+                Write-Log ('{0}: downloading {1} from {2}' -f $Ekb22H2Kb, $name, $SrcInternet)
+                Invoke-HttpDownload -Url $u -DestPath $dest -Label $Ekb22H2Kb -Base 0 -Span 1 | Out-Null
+            } catch {
+                if ($_.Exception.Message -eq $CancelMsg) { throw }
+                Write-Log ('{0}: downloading from {1} failed: {2}' -f $Ekb22H2Kb, $u, $_.Exception.Message)
+                if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+                continue
+            }
+            if (Test-FileIntegrity -Path $dest -ExpectedHash $nameHash) {
+                Write-Log ('{0}: saved {1} ({2:N2} MB)' -f $Ekb22H2Kb, $name, ((Get-Item -LiteralPath $dest).Length / 1MB))
+                return $dest
+            }
+            Write-Log ('{0}: the downloaded file fails the SHA-1 integrity check (expected {1}) - trying the next URL.' -f $Ekb22H2Kb, $nameHash)
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+        }
+        Write-Log ('{0}: could not be downloaded intact from any known URL - the forced upgrade will fetch it on demand when it is run.' -f $Ekb22H2Kb)
+        return $null
+    }
+
+    # MODE: Check / download catalog - ensures BOTH offline artifacts: refreshes the local wsusscn2.cab copy when the server has a newer one and keeps the KB5015684 enablement package ready next to it, so [Service] -> "Forced upgrade to 22H2" can run later without any network. Ends with a one-line readiness summary of the two files.
+    function Invoke-GetCatalog {
+        Write-Status 'Checking the catalog and the 22H2 enablement package...'
+        Set-Progress 0 'Checking wsusscn2.cab'
+        $cat = Get-CatalogFile
+        # the enablement package prefetch is non-fatal by design: when Get-CatalogFile just proved the CDN unreachable it is skipped with a hint, a failed download only logs the reason - the forced upgrade itself fetches the package on demand when it is run
+        $ekb = $null
+        if ($script:CatalogOffline) { Write-Log ('{0}: prefetch skipped - no server could be reached for the catalog either; it will be downloaded on demand by the forced upgrade.' -f $Ekb22H2Kb) }
+        else { $ekb = Get-Ekb22H2File }
+        $catTxt = 'missing'
+        if ($cat -and (Test-Path -LiteralPath $cat -PathType Leaf)) { $catTxt = ('OK ({0})' -f (Get-Item -LiteralPath $cat).LastWriteTime.ToString('dd.MM.yyyy')) }
+        $ekbTxt = 'missing'
+        if ($ekb) { $ekbTxt = 'OK' }
+        Write-Log ('Readiness: wsusscn2.cab: {0} / {1}: {2}.' -f $catTxt, $Ekb22H2Kb, $ekbTxt)
     }
 
     # Direct URLs of an update: DownloadContents first, BundledUpdates when empty. Delta-compressed and express .psf files are skipped (not applicable manually).
@@ -923,12 +1012,14 @@ $script:WorkerScript = {
                         $needFetch = $false
                     } else {
                         Set-Progress ($base + $span * 0.5) ('{0}: checking {1}' -f $Item.KB, $name)
-                        if (-not (Test-RemoteNewer -Url $dlUrl -LocalUtc (Get-Item -LiteralPath $dest).LastWriteTimeUtc -NoProxy:($srcName -eq $SrcWsus))) {
-                            Write-Log ('{0}: {1} already downloaded and up to date - skipping.' -f $Item.KB, $name)
-                            $needFetch = $false
-                        } else {
+                        $freshness = Test-RemoteNewer -Url $dlUrl -LocalUtc (Get-Item -LiteralPath $dest).LastWriteTimeUtc -NoProxy:($srcName -eq $SrcWsus)
+                        if ($freshness -eq 'newer') {
                             Write-Log ('{0}: {1} - a newer version exists on the server, re-downloading.' -f $Item.KB, $name)
                             Remove-Item -LiteralPath $dest -Force
+                        } else {
+                            if ($freshness -eq 'unreachable') { Write-Log ('{0}: {1} - the server could not be reached, keeping the downloaded copy.' -f $Item.KB, $name) }
+                            else { Write-Log ('{0}: {1} already downloaded and up to date - skipping.' -f $Item.KB, $name) }
+                            $needFetch = $false
                         }
                     }
                 }
@@ -1445,10 +1536,77 @@ $script:WorkerScript = {
         Write-Log 'Cleanup: run [Scan (offline)] again to refresh the download states in the update list.'
     }
 
+    # MODE: Service - Forced upgrade to 22H2. Downloads the Windows 10 22H2 Enablement Package (KB5015684, ~0.2 MB), extracts its payload cab and applies it via DISM /Add-Package /IgnoreCheck: the package applicability rules officially exclude the LTSC editions (wusa and the plain DISM applicability check refuse it there), while builds 19044 (21H2) and 19045 (22H2) share one code base and the package only flips the version switch - the change takes effect after the reboot. DISM instead of wusa, so the upgrade also works with the update agent service disabled.
+    function Invoke-Upgrade22H2 {
+        if (-not $IsAdmin) { throw 'The forced upgrade to 22H2 requires administrator rights. Restart the tool elevated.' }
+        Write-Status 'Forced upgrade to 22H2: preparing...'
+        $cv = $null
+        try { $cv = Get-ItemProperty -Path $RegOsBuild -ErrorAction Stop } catch { }
+        $build = 0
+        $ubr = 0
+        $edition = ''
+        $dispVer = ''
+        if ($cv) {
+            try { $build = [int]$cv.CurrentBuildNumber } catch { }
+            try { $ubr = [int]$cv.UBR } catch { }
+            $edition = [string]$cv.EditionID
+            $dispVer = [string]$cv.DisplayVersion
+        }
+        Write-Log ('Forced upgrade to 22H2: current system: edition "{0}", version "{1}", build {2}.{3}.' -f $edition, $dispVer, $build, $ubr)
+        # defense in depth: the GUI ran the same checks before showing the risk warning
+        if ($build -eq 19045) { Write-Log 'This system already runs version 22H2 (build 19045) - nothing to do.'; return }
+        if ($build -lt 19041 -or $build -gt 19044) { throw ('The enablement package applies to Windows 10 builds 19041-19044 (versions 2004 - 21H2); this system runs build {0} - aborted.' -f $build) }
+        if ($ubr -gt 0 -and $ubr -lt $Ekb22H2MinUbr) { throw ('The cumulative update of 26 July 2022 (KB5015878, build 1904x.{1}) or a later one is required; this system runs build {0}.{1}. Install the latest cumulative updates first, then retry.' -f $build, $Ekb22H2MinUbr) }
+        # the package file comes from the shared helper (an intact local copy is reused, otherwise it is downloaded) - the same helper also serves the [Check / download catalog] prefetch, so the file is usually already on disk at this point
+        Set-Progress 0 ('Downloading {0}' -f $Ekb22H2Kb)
+        $dest = Get-Ekb22H2File
+        if (-not $dest) { throw ('{0}: the enablement package could not be provided (no intact local copy, and the download failed) - check the Internet connection and try again, or place the {0} .msu manually into the Updates\{0} folder.' -f $Ekb22H2Kb) }
+        if (-not (Test-CabHeader -Path $dest)) { throw ('{0}: the downloaded file is not a valid cabinet (proxy interference?) - deleted. Run the operation again to retry.' -f $Ekb22H2Kb) }
+        # extract the payload cab from the MSU (an .msu is a cabinet wrapper, DISM consumes the inner cab)
+        $exDir = Join-Path (Split-Path -Parent $dest) 'extracted'
+        if (Test-Path -LiteralPath $exDir) { Remove-Item -LiteralPath $exDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $exDir -Force | Out-Null
+        Write-Log ('{0}: extracting the payload cab from {1}...' -f $Ekb22H2Kb, (Split-Path -Leaf $dest))
+        & "$env:SystemRoot\System32\expand.exe" $dest '-F:*' $exDir 2>&1 | Out-Null
+        $allCabs = @(Get-ChildItem -LiteralPath $exDir -Filter '*.cab' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'wsusscan' })
+        $cabs = @($allCabs | Where-Object { $_.Name -match $Ekb22H2Kb })
+        if ($cabs.Count -eq 0) { $cabs = $allCabs }
+        if ($cabs.Count -eq 0) { throw ('{0}: no payload cab found inside the MSU - extraction failed.' -f $Ekb22H2Kb) }
+        $cabPath = $cabs[0].FullName
+        Write-Log ('{0}: payload cab: {1} ({2:N2} MB)' -f $Ekb22H2Kb, $cabs[0].Name, ($cabs[0].Length / 1MB))
+        # the applicability result is logged but never blocks the install: on LTSC DISM reports the enablement package as not applicable (its rules target the regular editions), and forcing it through with /IgnoreCheck is the whole point of this mode
+        Write-Status 'Applying the 22H2 enablement package (DISM)...'
+        Set-Progress 0.5 'DISM /Add-Package (enablement package)'
+        $pkgIdentity = ''
+        $applicableTxt = 'unknown'
+        $cabInfo = Test-CabApplicable -CabPath $cabPath
+        if ($cabInfo.Ok) {
+            $pkgIdentity = $cabInfo.PackageName
+            $applicableTxt = 'No'
+            if ($cabInfo.Applicable) { $applicableTxt = 'Yes' }
+        }
+        $applicableNote = ''
+        if ($applicableTxt -eq 'No') { $applicableNote = ' (expected on LTSC: the package rules exclude the LTSC editions)' }
+        Write-Log ('{0}: DISM applicability check: {1}{2} - installing with /IgnoreCheck anyway.' -f $Ekb22H2Kb, $applicableTxt, $applicableNote)
+        if (Test-RebootPending) { Write-Log ('{0}: WARNING: a reboot is already pending from earlier updates - the package will only be STAGED now; the version switch happens after that reboot.' -f $Ekb22H2Kb) }
+        Write-Log ('{0}: DISM /Add-Package /IgnoreCheck: {1}' -f $Ekb22H2Kb, $cabs[0].Name)
+        $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\Dism.exe') -ArgumentList ('/Online /Quiet /NoRestart /Add-Package /PackagePath:"{0}" /IgnoreCheck' -f $cabPath) -Wait -PassThru
+        $info = Get-ExitCodeInfo -Code $p.ExitCode -Tool '.cab'
+        if ($info.Reboot) { $sync.RebootNeeded = $true }
+        Add-StateRecord -KB $Ekb22H2Kb -FilePath $dest -Method 'ekb' -Identity $pkgIdentity -ExitCode $p.ExitCode
+        if ($info.Ok) {
+            Write-Log ('{0}: exit code {1}: {2}. Reboot to complete the switch - afterwards winver should show version 22H2 (build 19045).' -f $Ekb22H2Kb, $p.ExitCode, $info.Text)
+        } else {
+            Write-Log ('{0}: exit code {1}: {2} - the upgrade did not complete.' -f $Ekb22H2Kb, $p.ExitCode, $info.Text)
+            Write-DismFailureDetails -DismOutput $null
+        }
+        Set-Progress 1 'Forced upgrade finished'
+    }
+
     #  Dispatcher
     try {
         switch ($Mode) {
-            $ModeGetCatalog { Set-Progress 0 'Checking wsusscn2.cab'; Get-CatalogFile | Out-Null; Write-Log 'Catalog is ready for the offline scan.' }
+            $ModeGetCatalog { Invoke-GetCatalog }
             $ModeScan { Invoke-Scan }
             $ModeDownload { Invoke-Download }
             $ModeInstall { Invoke-Install }
@@ -1456,6 +1614,7 @@ $script:WorkerScript = {
             $ModeUninstall { Invoke-Uninstall }
             $ModeCleanup { Invoke-Cleanup }
             $ModeDownloadQueue { Invoke-DownloadQueue }
+            $ModeUpgrade22H2 { Invoke-Upgrade22H2 }
         }
     } catch {
         if ($_.Exception.Message -eq $CancelMsg) {
@@ -1507,7 +1666,7 @@ function Start-Worker {
     $rs.SessionStateProxy.SetVariable('SearchCriteria', $script:SearchCriteria)
     $rs.SessionStateProxy.SetVariable('CancelMsg', $script:CancelMsg)
     # hand the shared constants (exit codes, source names, worker modes) to the worker runspace
-    foreach ($cn in 'ExitRebootRequired', 'ExitRebootRequiredAlt', 'ExitRebootInitiated', 'ExitAlreadyInstalled', 'ExitBadCommandLine', 'SrcInternet', 'SrcWsus', 'ModeGetCatalog', 'ModeScan', 'ModeDownload', 'ModeInstall', 'ModeListInstalled', 'ModeUninstall', 'ModeCleanup', 'ModeDownloadQueue') { $rs.SessionStateProxy.SetVariable($cn, (Get-Variable -Name $cn -Scope Script).Value) }
+    foreach ($cn in 'ExitRebootRequired', 'ExitRebootRequiredAlt', 'ExitRebootInitiated', 'ExitAlreadyInstalled', 'ExitBadCommandLine', 'SrcInternet', 'SrcWsus', 'ModeGetCatalog', 'ModeScan', 'ModeDownload', 'ModeInstall', 'ModeListInstalled', 'ModeUninstall', 'ModeCleanup', 'ModeDownloadQueue', 'ModeUpgrade22H2', 'Ekb22H2Kb', 'Ekb22H2MinUbr', 'Ekb22H2Urls', 'RegOsBuild') { $rs.SessionStateProxy.SetVariable($cn, (Get-Variable -Name $cn -Scope Script).Value) }
     $ps = [System.Management.Automation.PowerShell]::Create()
     $ps.Runspace = $rs
     [void]$ps.AddScript($script:WorkerScript.ToString())
@@ -1720,6 +1879,52 @@ function Receive-WorkerFinished {
     }
 }
 
+# Service menu: pre-checks and the risk warning for the forced upgrade to Windows 10 22H2 (enablement package KB5015684), then the worker run (download + DISM apply). Builds 19044 (21H2) and 19045 (22H2) share one code base and the package only flips the version switch; officially it targets the regular editions only, so on LTSC it is forced through with DISM /IgnoreCheck - see Invoke-Upgrade22H2 in the worker script
+function Start-ForcedUpgrade22H2 {
+    if (-not $script:IsAdmin) { Show-GuiMsg 'The forced upgrade requires administrator rights. Restart the tool elevated.'; return }
+    $cv = $null
+    try { $cv = Get-ItemProperty -Path $script:RegOsBuild -ErrorAction Stop } catch { }
+    $build = 0
+    $ubr = 0
+    $dispVer = ''
+    $prodName = ''
+    $edition = ''
+    if ($cv) {
+        try { $build = [int]$cv.CurrentBuildNumber } catch { }
+        try { $ubr = [int]$cv.UBR } catch { }
+        $dispVer = [string]$cv.DisplayVersion
+        $prodName = [string]$cv.ProductName
+        $edition = [string]$cv.EditionID
+    }
+    if ($build -eq 19045) { Show-GuiMsg 'This system already runs version 22H2 (build 19045) - nothing to upgrade.'; return }
+    if ($build -lt 19041 -or $build -gt 19044) {
+        Show-GuiMsg ('The enablement package applies to Windows 10 builds 19041-19044 (versions 2004 - 21H2). This system runs build {0} - the forced upgrade is not possible here.' -f $build)
+        return
+    }
+    # the 22H2 payload ships with the July 2022 LCU KB5015878 (build 1904x.1865): without it the package refuses to apply
+    if ($ubr -gt 0 -and $ubr -lt $script:Ekb22H2MinUbr) {
+        Show-GuiMsg ("The cumulative update of 26 July 2022 (KB5015878, build 1904x.1865) or a later one must be installed before the upgrade - this system runs build {0}.{1}.`n`nInstall the latest cumulative updates first ([Scan (offline)] -> [Install selected]), reboot, then run the forced upgrade again." -f $build, $ubr)
+        return
+    }
+    # a pending reboot would only stage the package instead of applying it
+    $rebootPending = $false
+    try {
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $rebootPending = $true }
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $rebootPending = $true }
+    } catch { }
+    if ($rebootPending) {
+        Show-GuiMsg 'A reboot from earlier updates is still pending. Reboot first, then run the forced upgrade again - otherwise the package would only be staged, not applied.'
+        return
+    }
+    $ltscNote = 'The method works for most users, but it is NOT an official upgrade path.'
+    if ($edition -like '*EnterpriseS*') { $ltscNote = 'LTSC editions are not an official target of the package, so it is forced through with DISM /IgnoreCheck - the community-known way. It works for most users, but it is NOT an official upgrade path.' }
+    $msg = ("Download and install the Windows 10 22H2 Enablement Package ({0}, about 0.2 MB) and switch this system to version 22H2 (build 19045)?`n`nCurrent system: {1}, version {2}, build {3}.{4}.`n`nBuilds 19044 (21H2) and 19045 (22H2) share one code base: the 22H2 payload is already on disk together with the installed cumulative updates, and the package only flips the version switch. The switch takes effect after a REBOOT.`n`n{5}`n`nWARNING: if the switch fails, the system may become unstable or unbootable, and a full Windows REINSTALL may be the only repair. Back up important data and close all programs before continuing.`n`nIf the upgraded system still boots but misbehaves, the package can be rolled back on the 'Installed (uninstall)' tab: DISM removes it and the version returns to 21H2 (build 19044).`n`nContinue with the forced upgrade?" -f $script:Ekb22H2Kb, $prodName, $dispVer, $build, $ubr, $ltscNote)
+    $ans = [System.Windows.Forms.MessageBox]::Show($form, $msg, 'Forced upgrade to 22H2', 'YesNo', 'Warning', [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    Add-GuiLog ('Forced upgrade to 22H2: starting. Current system: {0}, version {1}, build {2}.{3}.' -f $prodName, $dispVer, $build, $ubr)
+    [void](Start-Worker -Mode $script:ModeUpgrade22H2)
+}
+
 #  GUI (WinForms)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -1732,21 +1937,25 @@ $form.MinimumSize = New-Object System.Drawing.Size(900, 640)
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
-# --- Row 1: wsusscn2.cab catalog ---
+# --- Row 1: Work Dir button + wsusscn2.cab catalog ---
 $panelCatalog = New-Object System.Windows.Forms.TableLayoutPanel
 $panelCatalog.Dock = 'Top'
 $panelCatalog.Height = 34
-$panelCatalog.ColumnCount = 4
+$panelCatalog.ColumnCount = 5
 $panelCatalog.RowCount = 1
 $panelCatalog.Padding = New-Object System.Windows.Forms.Padding(4, 4, 4, 0)
+[void]$panelCatalog.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle -ArgumentList ([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$panelCatalog.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle -ArgumentList ([System.Windows.Forms.SizeType]::Absolute, 190)))
 [void]$panelCatalog.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle -ArgumentList ([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$panelCatalog.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle -ArgumentList ([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$panelCatalog.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle -ArgumentList ([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$panelCatalog.RowStyles.Add((New-Object System.Windows.Forms.RowStyle -ArgumentList ([System.Windows.Forms.SizeType]::Percent, 100)))
 
+$btnOpenDir = New-Object System.Windows.Forms.Button
+$btnOpenDir.Text = 'Work Dir'
+$btnOpenDir.AutoSize = $true
 $lblCatalog = New-Object System.Windows.Forms.Label
-$lblCatalog.Text = 'Catalog wsusscn2.cab:'
+$lblCatalog.Text = 'wsusscn2.cab:'
 $lblCatalog.TextAlign = 'MiddleLeft'
 $lblCatalog.Dock = 'Fill'
 $txtCatalog = New-Object System.Windows.Forms.TextBox
@@ -1762,10 +1971,11 @@ $btnBrowse.AutoSize = $true
 $btnCatalogDl = New-Object System.Windows.Forms.Button
 $btnCatalogDl.Text = 'Check / download catalog'
 $btnCatalogDl.AutoSize = $true
-$panelCatalog.Controls.Add($lblCatalog, 0, 0)
-$panelCatalog.Controls.Add($txtCatalog, 1, 0)
-$panelCatalog.Controls.Add($btnBrowse, 2, 0)
-$panelCatalog.Controls.Add($btnCatalogDl, 3, 0)
+$panelCatalog.Controls.Add($btnOpenDir, 0, 0)
+$panelCatalog.Controls.Add($lblCatalog, 1, 0)
+$panelCatalog.Controls.Add($txtCatalog, 2, 0)
+$panelCatalog.Controls.Add($btnBrowse, 3, 0)
+$panelCatalog.Controls.Add($btnCatalogDl, 4, 0)
 
 # --- Row 2: optional WSUS download source ---
 $panelWsus = New-Object System.Windows.Forms.TableLayoutPanel
@@ -1794,6 +2004,7 @@ $lblWsusHint.AutoEllipsis = $true
 $lblWsusHint.ForeColor = [System.Drawing.Color]::Gray
 $toolTip = New-Object System.Windows.Forms.ToolTip
 $toolTip.SetToolTip($txtWsus, "WSUS download source, used for DOWNLOADS only (the scan always stays offline).`nExamples: http://wsus:8530  |  http://wsus  |  \\wsus\wsus$\WSUSContent`nFiles missing on the WSUS server are automatically downloaded from the Internet instead.")
+$toolTip.SetToolTip($btnCatalogDl, "Checks the local wsusscn2.cab copy and downloads a fresh one when the server has a newer version (the first run downloads the whole catalog, 400-600 MB).`nAlso keeps the Windows 10 22H2 Enablement Package (KB5015684, ~0.2 MB) ready in Updates\KB5015684, so [Service] -> 'Forced upgrade to 22H2' can later run without any network.`nBoth files are integrity-checked (cabinet signature / the SHA-1 embedded in the file name); without a network the check quietly keeps the local files.")
 $panelWsus.Controls.Add($lblWsus, 0, 0)
 $panelWsus.Controls.Add($txtWsus, 1, 0)
 $panelWsus.Controls.Add($lblWsusHint, 2, 0)
@@ -1849,9 +2060,14 @@ $btnClearAll.AutoSize = $true
 $btnCleanup = New-Object System.Windows.Forms.Button
 $btnCleanup.Text = 'Cleanup leftovers'
 $btnCleanup.AutoSize = $true
-$btnOpenDir = New-Object System.Windows.Forms.Button
-$btnOpenDir.Text = 'Folder'
-$btnOpenDir.AutoSize = $true
+$btnService = New-Object System.Windows.Forms.Button
+$btnService.Text = 'Service'
+$btnService.AutoSize = $true
+$toolTip.SetToolTip($btnService, "Service operations.`n'Forced upgrade to 22H2': applies the Windows 10 22H2 Enablement Package (KB5015684, kept ready by [Check / download catalog]) via DISM - turns Windows 10 21H2 build 19044 (incl. Enterprise LTSC 2021) into 22H2 build 19045 after a reboot. Unofficial for LTSC - the confirmation dialog explains the risks. Requires administrator rights.")
+$menuService = New-Object System.Windows.Forms.ContextMenuStrip
+$miUpgrade22H2 = New-Object System.Windows.Forms.ToolStripMenuItem
+$miUpgrade22H2.Text = 'Forced upgrade to 22H2'
+[void]$menuService.Items.Add($miUpgrade22H2)
 $btnCancelOp = New-Object System.Windows.Forms.Button
 $btnCancelOp.Text = 'Cancel'
 $btnCancelOp.AutoSize = $true
@@ -1865,7 +2081,7 @@ $panelButtons.Controls.Add($btnScanInstall, 3, 0)
 $panelButtons.Controls.Add($btnMarkAll, 4, 0)
 $panelButtons.Controls.Add($btnClearAll, 5, 0)
 $panelButtons.Controls.Add($btnCleanup, 6, 0)
-$panelButtons.Controls.Add($btnOpenDir, 7, 0)
+$panelButtons.Controls.Add($btnService, 7, 0)
 $panelButtons.Controls.Add($btnCancelOp, 8, 0)
 $panelButtons.Controls.Add($btnAbout, 9, 0)
 
@@ -2074,7 +2290,7 @@ $btnCatalogDl.Add_Click({ [void](Start-Worker -Mode $script:ModeGetCatalog) })
 
 $btnScan.Add_Click({
         $script:AutoChain = $false    # a plain scan must never chain into the download/install steps
-        Add-GuiLog ('Starting the offline scan. Catalog: "{0}" (empty = the local copy in the working folder, or a download).' -f $txtCatalog.Text)
+        Add-GuiLog ('Starting the offline scan. Catalog: "{0}" (the prefilled default path = check/refresh the local copy in the working folder; another path = use exactly that file).' -f $txtCatalog.Text)
         [void](Start-Worker -Mode $script:ModeScan)
     })
 
@@ -2094,7 +2310,7 @@ $btnInstall.Add_Click({
     })
 
 $btnScanInstall.Add_Click({
-        Add-GuiLog ('Starting the one-click run: offline scan, then download of the still-missing files, then install of everything still checked. Catalog: "{0}" (empty = the local copy in the working folder, or a download).' -f $txtCatalog.Text)
+        Add-GuiLog ('Starting the one-click run: offline scan, then download of the still-missing files, then install of everything still checked. Catalog: "{0}" (the prefilled default path = check/refresh the local copy; another path = use exactly that file).' -f $txtCatalog.Text)
         # the chain flag makes the completion handler run the download/install steps by itself - no confirmation dialogs, so the run can be left unattended
         if (Start-Worker -Mode $script:ModeScan) { $script:AutoChain = $true }
     })
@@ -2105,6 +2321,12 @@ $btnClearAll.Add_Click({ foreach ($item in $lvUpdates.Items) { $item.Checked = $
 $btnOpenDir.Add_Click({
         try { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $script:WorkDir) | Out-Null } catch { }
     })
+$toolTip.SetToolTip($btnOpenDir, "Opens the working folder in Explorer: the wsusscn2.cab copy, the Updates subfolder, the log file, settings and the download queue.")
+# the Service button drops its menu below itself; the upgrade item runs the pre-checks and the risk warning, the worker does the rest
+$btnService.Add_Click({
+        $menuService.Show($btnService, (New-Object System.Drawing.Point(0, $btnService.Height)))
+    })
+$miUpgrade22H2.Add_Click({ Start-ForcedUpgrade22H2 })
 
 $btnCancelOp.Add_Click({
         $sync.Cancel = $true
@@ -2125,7 +2347,7 @@ $btnAbout.Add_Click({
         $txt = New-Object System.Windows.Forms.Label
         $txt.Location = New-Object System.Drawing.Point(12, 12)
         $txt.Size = New-Object System.Drawing.Size(480, 195)
-        $txt.Text = ("Windows Manual Update Offline Tool One`nVersion: {0}`nAuthor: Andrew Afanasiev (AfanasievAA@yandex.ru)`n`nManual update install/uninstall manager for Windows without automatic updates: offline scan against a local wsusscn2.cab catalog, download (Internet CDN or a WSUS server), local install via wusa/DISM/msiexec, uninstall, and a persistent download queue for moving update files from an offline to an online computer.`n`nProject page:" -f $Script:version)
+        $txt.Text = ("Windows Manual Update Offline Tool One`nVersion: {0}`nAuthor: Andrew Afanasiev (AfanasievAA@yandex.ru)`n`nManual update install/uninstall manager for Windows without automatic updates: offline scan against a local wsusscn2.cab catalog, download (Internet CDN or a WSUS server), local install via wusa/DISM/msiexec, uninstall, a persistent download queue for moving update files from an offline to an online computer, and a Service menu with a forced upgrade of Windows 10 21H2 (LTSC 2021) to 22H2 via the KB5015684 enablement package.`n`nProject page:" -f $Script:version)
         [void]$about.Controls.Add($txt)
         $link = New-Object System.Windows.Forms.LinkLabel
         $link.Location = New-Object System.Drawing.Point(12, 215)
@@ -2287,6 +2509,7 @@ $timer.Add_Tick({
         $btnRefreshInst.Enabled = (-not $busy)
         $btnUninstall.Enabled = (-not $busy) -and $script:HaveInstalledList -and $script:IsAdmin
         $btnCleanup.Enabled = (-not $busy) -and $script:IsAdmin
+        $btnService.Enabled = (-not $busy) -and $script:IsAdmin
         $btnAddQueue.Enabled = (-not $busy) -and $script:HaveScanResults
         $btnQueueDl.Enabled = (-not $busy)
         $btnQueueRemove.Enabled = (-not $busy)
@@ -2347,9 +2570,21 @@ Add-GuiLog ('Working folder: {0} - {1}. Update files go to {0}\Updates.' -f $scr
 Add-GuiLog ('Log file: {0}.' -f $script:LogFile)
 Add-GuiLog 'Workflow: [Scan] -> mark the needed updates -> [Download selected] -> [Install selected] -> after testing [Cleanup leftovers].'
 Add-GuiLog 'One-click: [Scan + Install] runs the whole sequence unattended - scan, download the missing files, install everything checked.'
+Add-GuiLog 'Service menu: [Service] -> "Forced upgrade to 22H2" switches Windows 10 21H2 (build 19044, incl. LTSC 2021) to 22H2 (build 19045) via the KB5015684 enablement package - unofficial for LTSC, read the warning dialog before running it. The [Check / download catalog] button keeps the enablement package downloaded and verified, so the upgrade is ready to run offline.'
 Add-GuiLog 'Offline -> online workflow: [Scan] on the offline PC -> [Add checked to queue] -> move the project folder to an online PC -> [Download queue] -> move the Updates folder back -> [Scan (offline)] -> [Install selected].'
 if (-not $script:IsAdmin) { Add-GuiLog 'Running WITHOUT administrator rights: the offline scan needs elevation too (it registers a scan package in the Windows Update service store), so scan/install/uninstall/cleanup are disabled; the download queue and file downloads work.' }
 if ($script:DownloadQueue.Count -gt 0) { Add-GuiLog ('Download queue: {0} item(s) restored from download-queue.json.' -f $script:DownloadQueue.Count) }
+# Readiness of the two offline artifacts in one line (the [Check / download catalog] button keeps both of them ready): the local wsusscn2.cab copy and the KB5015684 enablement package, its SHA-1 verified against the digest embedded in the file name
+$rdyCat = 'missing'
+$rdyCatFile = Join-Path $script:WorkDir 'Updates\wsusscn2.cab'
+if (Test-Path -LiteralPath $rdyCatFile -PathType Leaf) { $rdyCat = ('OK ({0})' -f (Get-Item -LiteralPath $rdyCatFile).LastWriteTime.ToString('dd.MM.yyyy')) }
+$rdyEkb = 'missing'
+try {
+    foreach ($ef in @(Get-ChildItem -LiteralPath (Join-Path $script:WorkDir ('Updates\' + $script:Ekb22H2Kb)) -Filter ('*' + $script:Ekb22H2Kb + '*.msu') -File -ErrorAction SilentlyContinue)) {
+        if ($ef.Name -match '_([0-9a-fA-F]{40})\.msu$' -and ((Get-FileHash -LiteralPath $ef.FullName -Algorithm SHA1).Hash -eq $Matches[1].ToUpper())) { $rdyEkb = 'OK'; break }
+    }
+} catch { }
+Add-GuiLog ('Readiness: wsusscn2.cab: {0} / {1}: {2} - [Check / download catalog] keeps both artifacts ready for the offline work.' -f $rdyCat, $script:Ekb22H2Kb, $rdyEkb)
 Update-QueueList
 
 $timer.Start()
