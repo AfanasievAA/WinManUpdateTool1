@@ -6,7 +6,8 @@
 
 **WinManUpdateTool1** is a portable PowerShell + WinForms tool for **searching, downloading, installing, and removing Windows updates manually**, without relying on a running Windows Update service and without contacting Microsoft Update / WSUS servers during scanning. Scanning is performed against a local `wsusscn2.cab` catalog via the Windows Update Agent API (`ServerSelection = ssOthers`). Update files are downloaded directly from the Microsoft CDN (or from a local WSUS store) and installed locally using `wusa.exe` / `DISM` / `msiexec`.
 
-<p align="center"><img width="1282" height="944" alt="ToolPic" src="https://github.com/user-attachments/assets/d17d8552-5f44-4d39-8968-2b89cb61184a" /></p>
+
+<p align="center"><img width="1283" height="941" alt="WinMan2" src="https://github.com/user-attachments/assets/15b299bd-2e06-4cdf-9d77-c716c326db9d" /></p>
 
 **English** | [Русский](#russian)
 
@@ -166,7 +167,7 @@ This project is distributed under the license specified in the [LICENSE](https:/
 
 **WinManUpdateTool1** - это портативный инструмент на PowerShell + WinForms для **поиска, загрузки, установки и удаления обновлений Windows вручную**, без зависимости от работающей службы Windows Update и без обращения к серверам Microsoft Update / WSUS во время сканирования. Сканирование выполняется по локальному каталогу `wsusscn2.cab` через Windows Update Agent API (`ServerSelection = ssOthers`). Файлы обновлений загружаются напрямую с CDN Microsoft (или из локального хранилища WSUS) и устанавливаются локально с помощью `wusa.exe` / `DISM` / `msiexec`.
 
-<p align="center"><img width="1282" height="944" alt="ToolPic" src="https://github.com/user-attachments/assets/d17d8552-5f44-4d39-8968-2b89cb61184a" /></p>
+<p align="center"><img width="1283" height="941" alt="WinMan2" src="https://github.com/user-attachments/assets/15b299bd-2e06-4cdf-9d77-c716c326db9d" /></p>
 
 [English](#english) | **Русский**
 
